@@ -34,6 +34,19 @@ npm install --global @i2v-ai/cli
 brew install i2v-ai/tap/i2v
 ```
 
+## One command
+
+```bash
+export I2V_API_KEY="YOUR_API_KEY"
+i2v image -p "A ceramic mug on an oak table" --max-cost-usd 0.05 --out ./mug.png
+i2v video -p "A dancer in a neon street" --image ref.png --duration 5 --max-cost-usd 0.60 --out ./clip.mp4
+```
+
+- `image` offers five models and `video` offers seven. `--model 1-5` or `--model kling` picks one explicitly; without the flag the default is used.
+- Both quote first. Without `--max-cost-usd` (or `I2V_MAX_COST_USD`) they stop at the quote and submit nothing.
+- `--image` takes a local file or a URL. For video it becomes the start frame.
+- `--json` returns `{model, name, taskId, status, files, outputs, cost, error}`.
+
 ## Generate with a budget
 
 ```bash
@@ -54,6 +67,7 @@ i2v status TASK_ID --wait 120 --out ./result.png
 | Command | Purpose |
 | --- | --- |
 | `list` / `doc` / `price` | Public catalog, model documentation, USD rates |
+| `image` / `video` | One-command generation from a short model menu, quoted and capped |
 | `plan` / `quote` | Validate inputs and quote the account reservation |
 | `upload` | Upload and verify a local reference file |
 | `run` | Submit with a ceiling, wait or return a receipt |

@@ -28,8 +28,15 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
-const VERSION = '1.3.2';
+const VERSION = '1.5.0';
 const DEFAULT_ORIGIN = 'https://i2v.ai';
+const NPM_PACKAGE = '@i2v-ai/cli';
+// 安装渠道决定升级命令：npm 全局装、npx 临时运行、单文件下载三种方式不同。
+const UPDATE_COMMANDS = {
+  npm: 'npm i -g ' + NPM_PACKAGE + '@latest',
+  npx: 'npx --yes ' + NPM_PACKAGE + '@latest',
+  file: 'curl -fsSLo i2v-cli.mjs ' + DEFAULT_ORIGIN + '/cli/i2v-cli.mjs',
+};
 const SUBMISSION_TIMEOUT = 18_000;
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -132,6 +139,31 @@ function origin() {
     );
   }
   return url.origin;
+}
+
+// 从运行路径判断安装渠道：/_npx/ 是 npx 缓存，node_modules/@i2v-ai/cli 是 npm 安装。
+function installChannel() {
+  const entry = String(process.argv[1] ?? '').replaceAll('\\', '/');
+  if (entry.includes('/_npx/')) return 'npx';
+  if (entry.includes('/node_modules/' + NPM_PACKAGE + '/')) return 'npm';
+  return 'file';
+}
+
+// 只有 npm 渠道才需要比对 registry，其他渠道以站点 release.json 为准。
+async function readNpmLatest(timeout = 6000) {
+  try {
+    const response = await fetch(
+      'https://registry.npmjs.org/' +
+        NPM_PACKAGE.replaceAll('/', '%2F') +
+        '/latest',
+      { redirect: 'error', signal: AbortSignal.timeout(timeout) }
+    );
+    if (!response.ok) return null;
+    const body = await response.json();
+    return typeof body.version === 'string' ? body.version : null;
+  } catch {
+    return null;
+  }
 }
 
 const fixedApiPaths = new Set([
@@ -658,15 +690,22 @@ function addUpdateInstructions(result, release, skillVersion) {
   ].filter(([, report]) => report.status === 'update_available');
   if (!updates.length) return;
   const versions = updates.map(([name, report]) => `${name} ${report.current} → ${report.published}`);
-  const message = `i2v.ai updates available (${versions.join(', ')}). Run the i2v.ai CLI doctor command for details.`;
+  const channel = installChannel();
+  const message =
+    `i2v.ai updates available (${versions.join(', ')}). ` +
+    `Update with: ${UPDATE_COMMANDS[channel]}. ` +
+    'Run the i2v.ai CLI doctor command for details.';
   result.instructions = [result.instructions, message].filter(Boolean).join('\n');
 }
 
 async function doctor() {
-  const [models, release, skillVersion, connection] = await Promise.all([
+  const channel = installChannel();
+  const [models, release, skillVersion, npmLatest, connection] =
+    await Promise.all([
     catalog().catch(() => null),
     readRelease(),
     localSkillVersion(),
+    channel === 'npm' ? readNpmLatest() : null,
     process.env.I2V_API_KEY?.trim()
       ? (async () => {
           try {
@@ -710,6 +749,8 @@ async function doctor() {
                 'prepare_generation',
                 'recover_submission',
                 'get_usage',
+                'list_transactions',
+                'list_payments',
               ].filter((name) => !toolNames.includes(name)),
             };
           } catch (error) {
@@ -724,6 +765,7 @@ async function doctor() {
   return {
     cliVersion: VERSION,
     endpoint: origin(),
+    install: { channel, updateCommand: UPDATE_COMMANDS[channel] },
     catalogModels: models?.length ?? null,
     connection,
     ...(connection.status === 'not_configured'
@@ -735,6 +777,7 @@ async function doctor() {
       : {}),
     updates: {
       cli: versionReport(VERSION, release?.cliVersion),
+      ...(npmLatest ? { npm: versionReport(VERSION, npmLatest) } : {}),
       skill: versionReport(skillVersion, release?.skillVersion),
       remoteMcp: versionReport(connection.serverVersion, release?.mcpServerVersion),
       setupUrl: new URL('/mcp', origin()).href,
@@ -1231,6 +1274,52 @@ function resultEnvelope(entry, task) {
   };
 }
 
+// 专属价：模型级只展示折扣最大的一档，完整规格留给 --json。
+function usdLabel(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? String(amount) : String(value);
+}
+
+function bestExclusiveOffer(row) {
+  let best;
+  for (const channel of ['mcp', 'api', 'web']) {
+    if (!row.discountedChannels.includes(channel)) continue;
+    const percent = row.savingsPercent[channel] ?? 0;
+    if (!best || percent > best.percent)
+      best = { channel, amount: row.amounts[channel], percent };
+  }
+  return best;
+}
+
+function exclusiveText(report, query) {
+  if (!report.models.length)
+    return query
+      ? 'No exclusive prices matched "' + query + '".'
+      : 'No exclusive prices on this account.';
+  const lines = report.models.map((model) => {
+    const offers = model.rows
+      .map((row) => ({ row, offer: bestExclusiveOffer(row) }))
+      .filter((item) => item.offer)
+      .toSorted((left, right) => right.offer.percent - left.offer.percent);
+    const { row, offer } = offers[0];
+    const unit = row.unit === 'request' ? '' : '/' + row.unit;
+    return [
+      model.modelId,
+      model.name,
+      '$' +
+        usdLabel(offer.amount) +
+        unit +
+        ' vs $' +
+        usdLabel(row.standardUsd) +
+        unit,
+      offer.percent + '% off',
+      model.rows.length +
+        (model.rows.length === 1 ? ' configuration' : ' configurations'),
+    ].join('\t');
+  });
+  return lines.join('\n') + '\nPass --json for every configuration.';
+}
+
 /** Render the quote the same way the task result is rendered: what, with which settings, for how much. */
 function quoteText(entry, estimate) {
   const cost =
@@ -1286,6 +1375,7 @@ const HELP = `i2v.ai CLI ${VERSION} · Node.js 20+
   list [--type image|video] [--task CATEGORY] [--provider BRAND] [--q QUERY]
   doc MODEL [--schema] [--locale en|zh]
   price [QUERY]
+  exclusive [QUERY]
   recommend [QUERY] [--task TYPE] [--model MODEL] [--input CONSTRAINTS_JSON]
   image -p PROMPT [--model N|NAME] [--image FILE ...] [--aspect-ratio R] [--resolution R]
             [--max-cost-usd USD] [--out FILE | --out-dir DIR] [--no-wait | --wait SECONDS]
@@ -1295,7 +1385,13 @@ const HELP = `i2v.ai CLI ${VERSION} · Node.js 20+
   recover IDEMPOTENCY_KEY
   doctor
   balance
-  usage [--range today|yesterday|7d|30d|90d]
+  usage [--range today|yesterday|7d|30d|90d] [--from ISO] [--to ISO]
+            [--granularity day|hour] [--model MODEL] [--scope account|key]
+  transactions [--from ISO] [--to ISO] [--kind a,b] [--direction increase|decrease]
+            [--search TEXT] [--model MODEL] [--limit N] [--cursor CURSOR] [--scope account|key]
+  payments [--from ISO] [--to ISO] [--status STATUS] [--provider BRAND]
+            [--limit N] [--cursor CURSOR]
+  payment PAYMENT_ID
   quote MODEL (--input JSON | --input-file FILE | --stdin)
   upload FILE [--content-type MIME]
   run MODEL (--input JSON | --input-file FILE | --stdin) --max-cost-usd USD
@@ -1306,6 +1402,7 @@ const HELP = `i2v.ai CLI ${VERSION} · Node.js 20+
 
 image and video quote first. Without --max-cost-usd (or I2V_MAX_COST_USD) they stop at the quote.
 Pass --json for structured results. Set I2V_API_KEY for account and task actions.
+price reads the public catalog; exclusive lists your account prices below those rates.
 I2V_MAX_COST_USD supplies a default spending ceiling.
 I2V_STATE_DIR overrides where local submission receipts are saved.
 I2V_WORKSPACE_DIR enables local MCP file tools and sets the CLI file root.
@@ -1317,6 +1414,16 @@ const flags = {
   type: 'string',
   task: 'string',
   range: 'string',
+  from: 'string',
+  to: 'string',
+  granularity: 'string',
+  scope: 'string',
+  limit: 'string',
+  cursor: 'string',
+  kind: 'string',
+  direction: 'string',
+  search: 'string',
+  status: 'string',
   model: 'string',
   'expected-revision': 'string',
   provider: 'string',
@@ -1349,6 +1456,7 @@ const commands = {
   list: [0, 0, ['type', 'task', 'provider', 'q']],
   doc: [1, 1, ['schema', 'locale']],
   price: [0, 1, []],
+  exclusive: [0, 1, []],
   recommend: [0, 1, ['task', 'model', ...inputFlags]],
   image: [
     0,
@@ -1387,7 +1495,28 @@ const commands = {
   recover: [1, 1, []],
   doctor: [0, 0, []],
   balance: [0, 0, []],
-  usage: [0, 0, ['range']],
+  usage: [0, 0, ['range', 'from', 'to', 'granularity', 'model', 'scope']],
+  transactions: [
+    0,
+    0,
+    [
+      'from',
+      'to',
+      'kind',
+      'direction',
+      'search',
+      'model',
+      'limit',
+      'cursor',
+      'scope',
+    ],
+  ],
+  payments: [
+    0,
+    0,
+    ['from', 'to', 'status', 'provider', 'limit', 'cursor'],
+  ],
+  payment: [1, 1, []],
   quote: [1, 1, inputFlags],
   upload: [1, 1, ['content-type']],
   run: [
@@ -1448,6 +1577,47 @@ function waitTime(value, fallback) {
 }
 
 async function main() {
+// 账单查询的参数归一口径：CLI 只做取值校验，权限判定留给服务端。
+// 省略 --scope 时不强行指定：服务端按 Key 的账单权限取默认值（无账户权限自动降为 key）。
+function billingScopeOption(value) {
+  if (value === undefined) return undefined;
+  if (!['account', 'key'].includes(value))
+    throw invalid('--scope accepts account or key.');
+  return value;
+}
+
+function granularityOption(value) {
+  if (value === undefined) return undefined;
+  if (!['day', 'hour'].includes(value))
+    throw invalid('--granularity accepts day or hour.');
+  return value;
+}
+
+function ledgerDirectionOption(value) {
+  if (value === undefined) return undefined;
+  if (!['increase', 'decrease'].includes(value))
+    throw invalid('--direction accepts increase or decrease.');
+  return value;
+}
+
+function ledgerKindsOption(value) {
+  if (value === undefined) return undefined;
+  const kinds = value
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!kinds.length || kinds.length > 10)
+    throw invalid('--kind accepts up to 10 comma-separated values.');
+  return kinds;
+}
+
+function pageLimitOption(value) {
+  if (value === undefined) return undefined;
+  if (!/^\d{1,3}$/.test(value) || Number(value) < 1 || Number(value) > 100)
+    throw invalid('--limit accepts 1–100.');
+  return Number(value);
+}
+
   const [command, ...args] = process.argv.slice(2);
   if (!command || command === '--help' || command === 'help')
     return console.log(HELP);
@@ -1604,13 +1774,53 @@ async function main() {
     case 'price':
       result = publishedPrices(await catalog({ q: arg }));
       break;
+    case 'exclusive': {
+      const report = await tool('get_exclusive_prices', {
+        ...(arg ? { search: arg } : {}),
+      });
+      result = values.json ? report : exclusiveText(report, arg);
+      break;
+    }
     case 'balance': {
       const { balance, reserved, funding } = await tool('get_account', {});
       result = { balance, reserved, funding };
       break;
     }
     case 'usage':
-      result = await tool('get_usage', { range: values.range });
+      result = await tool('get_usage', {
+        range: values.range,
+        from: values.from,
+        to: values.to,
+        granularity: granularityOption(values.granularity),
+        modelId: values.model,
+        scope: billingScopeOption(values.scope),
+      });
+      break;
+    case 'transactions':
+      result = await tool('list_transactions', {
+        from: values.from,
+        to: values.to,
+        kind: ledgerKindsOption(values.kind),
+        direction: ledgerDirectionOption(values.direction),
+        search: values.search,
+        model: values.model,
+        limit: pageLimitOption(values.limit),
+        cursor: values.cursor,
+        scope: billingScopeOption(values.scope),
+      });
+      break;
+    case 'payments':
+      result = await tool('list_payments', {
+        from: values.from,
+        to: values.to,
+        status: values.status,
+        provider: values.provider,
+        limit: pageLimitOption(values.limit),
+        cursor: values.cursor,
+      });
+      break;
+    case 'payment':
+      result = await tool('get_payment', { paymentId: arg });
       break;
     case 'quote':
       result = await quote(arg, await readInput(values, workspace));

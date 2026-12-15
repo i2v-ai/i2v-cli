@@ -62,6 +62,21 @@ i2v status TASK_ID --wait 120 --out ./result.png
 - `status --wait` retries HTTP 429, 502, 503 and 504 inside the same deadline, honoring `Retry-After`.
 - `recover OPERATION_ID` looks up the original receipt when the submit response was lost.
 
+## Read your bills
+
+```bash
+export I2V_API_KEY="YOUR_API_KEY"
+i2v balance
+i2v usage --range 30d --json
+i2v transactions --from 2026-12-01T00:00:00Z --kind settle,usage_refund --limit 50
+i2v payments --status completed --limit 10
+i2v payment PAYMENT_ID
+```
+
+`usage` buckets settled charges by UTC booking date; `--granularity hour` and `--from`/`--to` narrow a window to at most 366 days.
+`transactions` pages the raw ledger (charges, refunds, grants, expiries, revocations) and accepts `--direction`, `--search`, `--model` and `--cursor`.
+Keys created with "This key only" billing access read their own rows by default; add `--scope account` only when the key is allowed to read the whole account.
+
 ## Commands
 
 | Command | Purpose |
@@ -73,6 +88,7 @@ i2v status TASK_ID --wait 120 --out ./result.png
 | `run` | Submit with a ceiling, wait or return a receipt |
 | `status` / `recover` | Continue a task or recover a lost submission |
 | `balance` / `usage` | USD balance and settled usage |
+| `transactions` / `payments` / `payment` | Ledger entries, payments and a single payment receipt |
 | `doctor` | Check the CLI, API and MCP configuration |
 | `mcp` | Start the local stdio MCP server |
 

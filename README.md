@@ -16,6 +16,7 @@
   <a href="https://i2v.ai/cli"><img alt="Docs" src="https://img.shields.io/badge/docs-i2v.ai%2Fcli-6366f1?style=flat-square"></a>
   <a href="https://i2v.ai/api/mcp"><img alt="Remote MCP" src="https://img.shields.io/badge/MCP-i2v.ai%2Fapi%2Fmcp-0ea5e9?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square"></a>
+  <a href="https://glama.ai/mcp/servers/i2v-ai/i2v-cli"><img alt="i2v-ai/i2v-cli MCP server" src="https://glama.ai/mcp/servers/i2v-ai/i2v-cli/badges/score.svg"></a>
 </p>
 
 <br>
